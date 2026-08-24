@@ -491,6 +491,8 @@ color: #e0e0e0;
 
 <button onclick="toggleExtract()">Extract Column</button>
 
+<button onclick="toggleAutoVocab()" style="background:#2b7cff;">⚡ Auto Vocab Builder</button>
+
 <button onclick="toggleSpecialExtract()" style="background:#8e24aa;">📦 Special Extract Column</button>
 <button onclick="toggleSpecialUpload()" style="background:#8e24aa;">📥 Special Upload Column</button>
 
@@ -626,6 +628,51 @@ Upload
 </div>
 
 
+
+
+<!-- ===============================
+    AUTO VOCAB BUILDER (one-click frequency automation)
+    Runs the same algorithm as the Frequency Finder popup,
+    three times (1/2/3-word combos), and stacks the results
+    straight into Column A. Nothing about the Frequency Finder
+    itself is changed.
+================================ -->
+<div id="autoVocabBox" style="display:none; margin-top:10px; border:1px solid #2b7cff; padding:10px; border-radius:8px; background:#111; color:#fff;">
+
+<h3>⚡ Auto Vocab Builder</h3>
+<div style="font-size:12px; color:#aaa; margin-bottom:8px;">
+Paste your target-language text below (a chapter, a whole book, a gospel
+presentation, whatever). This finds the top most-frequent single words,
+then the top most-frequent 2-word combos, then the top most-frequent
+3-word combos — and stacks all three lists into Column A, ready for you
+to add translations in Column B.
+</div>
+
+<textarea
+id="autoVocabText"
+placeholder="Paste your text here…"
+style="width:100%; height:180px; font-family:monospace; background:#141414; color:#e0e0e0; border:1px solid #333;"
+></textarea>
+
+<br><br>
+
+<label><strong>Top N per list</strong> (default 30)</label><br>
+<input id="autoVocabTopN" type="number" min="1" max="500" value="30" style="padding:8px; font-size:15px; width:100px;">
+
+<br><br>
+
+<label><strong>Start Cell</strong> (e.g. A1)</label><br>
+<input id="autoVocabStart" type="text" placeholder="A1" style="padding:8px; font-size:15px; width:130px;">
+
+<br><br>
+
+<button onclick="autoBuildVocabTable()" style="background:#2b7cff; padding:12px 28px; font-size:16px;">
+Generate Table (1★ 2★ 3-word)
+</button>
+
+<div id="autoVocabStatus" style="font-size:12px; color:#8f8; margin-top:8px;"></div>
+
+</div>
 
 
 <!-- ===============================
@@ -943,6 +990,122 @@ window.toggleReader = function () {
   const bar = document.getElementById("toolbar");
   if (!bar) return;
   bar.style.display = (bar.style.display === "flex") ? "none" : "flex";
+};
+
+// ===============================
+// 8. AUTO VOCAB BUILDER
+// (Same tokenizing/n-gram math as the Frequency Finder popup —
+//  just run three times back-to-back and stacked into Column A)
+// ===============================
+function normalizeTextForFreq(text) {
+  text = text.normalize("NFKC");
+  text = text.replace(/\p{N}/gu, " ");
+  text = text.toLocaleLowerCase();
+  text = text.replace(/[\p{P}\p{S}\p{C}]/gu, " ");
+  text = text.replace(/\s+/g, " ").trim();
+  return text;
+}
+
+function tokenizeForFreq(text) {
+  const m = text.match(/\p{L}+/gu);
+  return m ? m : [];
+}
+
+function buildNgramsForFreq(words, n) {
+  if (n < 1) n = 1;
+  const out = [];
+  for (let i = 0; i <= words.length - n; i++) {
+    out.push(words.slice(i, i + n).join(" "));
+  }
+  return out;
+}
+
+function topFrequencyList(words, n, topN) {
+  const units = buildNgramsForFreq(words, n);
+  const freq = Object.create(null);
+  for (let i = 0; i < units.length; i++) {
+    freq[units[i]] = (freq[units[i]] || 0) + 1;
+  }
+  return Object.keys(freq)
+    .map(function (w) { return { word: w, count: freq[w] }; })
+    .sort(function (a, b) { return b.count - a.count; })
+    .slice(0, topN);
+}
+
+window.toggleAutoVocab = function () {
+  const box = document.getElementById("autoVocabBox");
+  if (!box) return;
+  // Close other popup boxes so only one is open at a time
+  ["uploadBox", "extractBox", "specialExtractBox", "specialUploadBox"].forEach(function (id) {
+    const el = document.getElementById(id);
+    if (el) el.style.display = "none";
+  });
+  box.style.display = (box.style.display === "block") ? "none" : "block";
+};
+
+window.autoBuildVocabTable = function () {
+  const statusEl = document.getElementById("autoVocabStatus");
+  const raw = document.getElementById("autoVocabText")?.value || "";
+
+  if (!raw.trim()) {
+    alert("Please paste some text first.");
+    return;
+  }
+
+  let topN = parseInt(document.getElementById("autoVocabTopN")?.value, 10);
+  if (!topN || topN < 1) topN = 30;
+
+  const startCellInput = document.getElementById("autoVocabStart")
+    ?.value?.trim().toUpperCase() || "A1";
+  const match = startCellInput.match(/^([A-Z]+)(\d+)$/);
+  if (!match) {
+    alert("Invalid start cell. Use A1, B1, etc.");
+    return;
+  }
+  const startCol = match[1].charCodeAt(0) - 65;
+  const startRow = parseInt(match[2]) - 1;
+
+  if (statusEl) statusEl.textContent = "Crunching frequencies…";
+
+  // setTimeout lets the status message paint before the (synchronous) crunching runs
+  setTimeout(function () {
+    const cleaned = normalizeTextForFreq(raw);
+    const words = tokenizeForFreq(cleaned);
+
+    if (!words.length) {
+      alert("No words found in that text.");
+      if (statusEl) statusEl.textContent = "";
+      return;
+    }
+
+    const singles = topFrequencyList(words, 1, topN);
+    const doubles = topFrequencyList(words, 2, topN);
+    const triples = topFrequencyList(words, 3, topN);
+
+    const stacked = singles.concat(doubles, triples).map(function (d) { return d.word; });
+
+    // Auto-expand the sheet if the stacked list runs past the bottom
+    const neededRows = startRow + stacked.length;
+    const currentDataRows = sheetTable.rows.length - 2; // minus header + selector rows
+    if (neededRows > currentDataRows) {
+      addNewRows(neededRows - currentDataRows);
+    }
+
+    for (let i = 0; i < stacked.length; i++) {
+      const r = startRow + i;
+      const row = sheetTable.rows[r + 2];   // +2 for header + selector row
+      if (!row) continue;
+      const cell = row.cells[startCol + 1]; // +1 for row-number column
+      if (cell) cell.innerText = stacked[i];
+    }
+
+    if (statusEl) {
+      statusEl.textContent =
+        "✅ Done — " + singles.length + " single words, " + doubles.length +
+        " 2-word combos, " + triples.length + " 3-word combos (" +
+        stacked.length + " rows total), starting at " + startCellInput + ".";
+    }
+  }, 30);
 };
 </script>
 
