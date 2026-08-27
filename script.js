@@ -598,15 +598,17 @@ function updateLanguageDropdowns() {
 document.body.insertAdjacentHTML('beforeend', `
   <input type="file" id="cellFileInput" accept="image/jpeg, image/jpg, image/png, image/gif, image/webp, audio/mp3, audio/mpeg, audio/webm, audio/wav, audio/ogg, video/webm, video/mp4" style="display:none">
   <button id="floatingClip" contenteditable="false" title="Attach Media">📎</button>
+  <button id="floatingMic" contenteditable="false" title="Record Audio">🎤</button>
   <div id="mediaPopup"></div>
 `);
 
 const floatingClip = document.getElementById("floatingClip");
+const floatingMic = document.getElementById("floatingMic");
 const fileInput = document.getElementById("cellFileInput");
 const sheetWrap = document.getElementById("sheetWrap");
 let activeCell = null;
 
-// Show paperclip when cell is focused
+// Show paperclip + mic when cell is focused
 document.getElementById("sheet").addEventListener("focusin", (e) => {
     if (e.target.tagName === "TD") {
         activeCell = e.target;
@@ -614,16 +616,140 @@ document.getElementById("sheet").addEventListener("focusin", (e) => {
         floatingClip.style.display = "block";
         floatingClip.style.top = (window.scrollY + rect.top + 4) + "px";
         floatingClip.style.left = (window.scrollX + rect.right - 28) + "px";
+
+        // Don't yank the mic icon away from the cell that's actively recording
+        if (!cellMicRecording) {
+            floatingMic.style.display = "block";
+            floatingMic.style.top = (window.scrollY + rect.top + 4) + "px";
+            floatingMic.style.left = (window.scrollX + rect.right - 56) + "px";
+        }
     }
 });
 
-// Hide paperclip on scroll/click outside
-sheetWrap.addEventListener("scroll", () => floatingClip.style.display = "none");
+// Hide paperclip/mic on scroll/click outside (but never hide the mic mid-recording)
+sheetWrap.addEventListener("scroll", () => {
+    floatingClip.style.display = "none";
+    if (!cellMicRecording) floatingMic.style.display = "none";
+});
 document.addEventListener("mousedown", (e) => {
-    if (e.target !== floatingClip && e.target.tagName !== "TD") {
+    if (e.target !== floatingClip && e.target !== floatingMic && e.target.tagName !== "TD") {
         floatingClip.style.display = "none";
+        if (!cellMicRecording) floatingMic.style.display = "none";
     }
 });
+
+// ===============================
+// PER-CELL MIC RECORDING
+// Records straight from the cell's own hover/tap icon.
+// On Stop: saves a copy to the device (same as the big Record
+// button already does) AND attaches it to the cell using the
+// exact same mediaUrls/mediaTypes system the paperclip uses,
+// so Start Reading fires it automatically when it passes over
+// that cell — no extra step needed.
+// ===============================
+let cellMicRecorder = null;
+let cellMicChunks = [];
+let cellMicStream = null;
+let cellMicRecording = false;
+let cellMicTargetCell = null;
+
+floatingMic.addEventListener("mousedown", async (e) => {
+    e.preventDefault();
+
+    if (!cellMicRecording) {
+        if (!activeCell) return;
+        cellMicTargetCell = activeCell;
+
+        try {
+            cellMicStream = await navigator.mediaDevices.getUserMedia({ audio: true });
+        } catch (err) {
+            alert("❌ Microphone access failed: " + err.message);
+            return;
+        }
+
+        const options = { mimeType: 'audio/webm;codecs=opus' };
+        const supported = MediaRecorder.isTypeSupported(options.mimeType);
+        cellMicRecorder = new MediaRecorder(cellMicStream, supported ? options : {});
+        cellMicChunks = [];
+
+        cellMicRecorder.ondataavailable = (ev) => {
+            if (ev.data && ev.data.size > 0) cellMicChunks.push(ev.data);
+        };
+
+        cellMicRecorder.onstop = () => {
+            finishCellMicRecording();
+        };
+
+        cellMicRecorder.start();
+        cellMicRecording = true;
+        floatingMic.textContent = "⏹";
+        floatingMic.classList.add("mic-recording");
+        floatingMic.title = "Stop Recording";
+    } else {
+        cellMicRecorder.stop();
+        cellMicRecording = false;
+        floatingMic.textContent = "🎤";
+        floatingMic.classList.remove("mic-recording");
+        floatingMic.title = "Record Audio";
+    }
+});
+
+function finishCellMicRecording() {
+    if (cellMicStream) {
+        cellMicStream.getTracks().forEach(t => t.stop());
+        cellMicStream = null;
+    }
+
+    const cell = cellMicTargetCell;
+    cellMicTargetCell = null;
+
+    if (!cellMicChunks.length || !cell) {
+        cellMicChunks = [];
+        floatingMic.style.display = "none";
+        return;
+    }
+
+    const actualMimeType = cellMicChunks[0].type || 'audio/webm';
+    const extension = actualMimeType.includes('ogg') ? 'ogg' : 'webm';
+    const audioBlob = new Blob(cellMicChunks, { type: actualMimeType });
+    cellMicChunks = [];
+
+    // 1. Save a copy straight to the user's device
+    const downloadUrl = URL.createObjectURL(audioBlob);
+    const a = document.createElement("a");
+    a.href = downloadUrl;
+    a.download = `cell_recording_${getTimestamp()}.${extension}`;
+    document.body.appendChild(a);
+    a.click();
+    document.body.removeChild(a);
+    URL.revokeObjectURL(downloadUrl);
+
+    // 2. Attach it to the cell (same mechanism as the paperclip)
+    let mediaUrls = [];
+    let mediaTypes = [];
+    if (cell.dataset.mediaUrls) {
+        try {
+            mediaUrls = JSON.parse(cell.dataset.mediaUrls);
+            mediaTypes = JSON.parse(cell.dataset.mediaTypes);
+        } catch (err) {
+            mediaUrls = [];
+            mediaTypes = [];
+        }
+    }
+
+    const attachUrl = URL.createObjectURL(audioBlob);
+    mediaUrls.push(attachUrl);
+    mediaTypes.push(actualMimeType);
+
+    cell.dataset.mediaUrls = JSON.stringify(mediaUrls);
+    cell.dataset.mediaTypes = JSON.stringify(mediaTypes);
+
+    if (!cell.innerHTML.includes("🎵")) {
+        cell.appendChild(document.createTextNode(" 🎵"));
+    }
+
+    floatingMic.style.display = "none";
+}
 
 // Trigger file upload
 floatingClip.addEventListener("mousedown", (e) => {
@@ -632,18 +758,39 @@ floatingClip.addEventListener("mousedown", (e) => {
 });
 
 // Handle file attachment (SUPER RELIABLE EMOJI FIX)
-fileInput.addEventListener("change", function(e) {
+fileInput.addEventListener("change", async function(e) {
     const file = e.target.files[0];
     if (!file || !activeCell) return;
+    const cellForThisFile = activeCell; // capture now, in case focus moves before this finishes
+
+    // SAVE-TABLE RELIABILITY FIX: read the picked file into memory and
+    // rebuild it as a plain Blob right now, immediately after picking.
+    // On many phones (especially iOS picking from Files/Photos), the
+    // File object handed back by <input type="file"> is backed by a
+    // short-lived OS-level resource — it plays fine immediately, but if
+    // you go on to attach several more files to other cells before
+    // finally clicking Save Table, that original reference can go stale
+    // by the time Save Table re-fetches it to encode it. A plain
+    // in-memory Blob (built from bytes we already grabbed) has no such
+    // expiry — which is exactly why mic recordings never had this
+    // problem: they were already pure in-memory Blobs from the start.
+    let safeBlob;
+    try {
+        const buffer = await file.arrayBuffer();
+        safeBlob = new Blob([buffer], { type: file.type || "application/octet-stream" });
+    } catch (err) {
+        console.error("Could not read attached file into memory, using original reference:", err);
+        safeBlob = file;
+    }
 
     // Get existing attachments
     let mediaUrls = [];
     let mediaTypes = [];
     
-    if (activeCell.dataset.mediaUrls) {
+    if (cellForThisFile.dataset.mediaUrls) {
         try {
-            mediaUrls = JSON.parse(activeCell.dataset.mediaUrls);
-            mediaTypes = JSON.parse(activeCell.dataset.mediaTypes);
+            mediaUrls = JSON.parse(cellForThisFile.dataset.mediaUrls);
+            mediaTypes = JSON.parse(cellForThisFile.dataset.mediaTypes);
         } catch(e) {
             mediaUrls = [];
             mediaTypes = [];
@@ -651,13 +798,13 @@ fileInput.addEventListener("change", function(e) {
     }
 
     // Add new file
-    const fileUrl = URL.createObjectURL(file);
+    const fileUrl = URL.createObjectURL(safeBlob);
     mediaUrls.push(fileUrl);
-    mediaTypes.push(file.type);
+    mediaTypes.push(safeBlob.type || file.type);
 
     // Save arrays to dataset
-    activeCell.dataset.mediaUrls = JSON.stringify(mediaUrls);
-    activeCell.dataset.mediaTypes = JSON.stringify(mediaTypes);
+    cellForThisFile.dataset.mediaUrls = JSON.stringify(mediaUrls);
+    cellForThisFile.dataset.mediaTypes = JSON.stringify(mediaTypes);
 
     // ==== EMOJI FIX: Works 100% of the time ====
     const emojiMap = {
@@ -681,15 +828,18 @@ fileInput.addEventListener("change", function(e) {
         }
     }
     
-    // FORCE ADD EMOJI if not present
+    // FORCE ADD EMOJI if not present — always on the cell this file was
+    // actually attached to, not whatever cell happens to be focused now
+    // (the user may have already clicked into another cell while this
+    // file was being read into memory above).
     const emoji = emojiMap[typePrefix];
-    if (emoji && !activeCell.innerHTML.includes(emoji)) {
-        activeCell.appendChild(document.createTextNode(` ${emoji}`));
+    if (emoji && !cellForThisFile.innerHTML.includes(emoji)) {
+        cellForThisFile.appendChild(document.createTextNode(` ${emoji}`));
     }
     
     this.value = ""; 
     floatingClip.style.display = "none"; 
-    placeCaretAtEnd(activeCell); 
+    if (activeCell === cellForThisFile) placeCaretAtEnd(activeCell);
 });
 
 
@@ -715,7 +865,9 @@ function speak(text, lang, rate,cell) {
 utter.pitch = 1.05;
     
  utter.onend = function() {
-      incrementCellListenCount(cell);
+      // Heatmap counting now happens the instant the cell is
+      // highlighted/starts playing (see startReading), not here —
+      // this just resolves the speech promise.
       resolve();
     };
 
@@ -934,8 +1086,6 @@ function playCellMedia(cell, overlapMs) {
 
       window.currentMediaElements.push(audio);
 
-      window._currentCellForAudio = cell;
-
       if (overlapMs && isLastAudioInCell) {
         // Early-resolve: don't block the reader waiting for this
         // audio to finish. It keeps playing in the background — but
@@ -1014,10 +1164,12 @@ function playAndWaitForAudio(audio, overlapMs) {
     }
 
     audio.onended = function() {
-      // Increment for the cell that owns this audio
-      if (window._currentCellForAudio) {
-        incrementCellListenCount(window._currentCellForAudio);
-      }
+      // Heatmap counting now happens the instant the cell is
+      // highlighted/starts playing (see startReading), not here.
+      // (This used to increment window._currentCellForAudio, a single
+      // shared global — which is exactly what caused counts to land on
+      // the wrong cell whenever Overlap let more than one cell's audio
+      // be in flight at once.)
       done();
     };
     audio.onerror = done;
@@ -1120,8 +1272,29 @@ async function startReading() {
   const repeatCell = parseInt(document.getElementById("repeatCell")?.value || "1");
 
   const start = parseCell(document.getElementById("startCell")?.value) || { row: 1, col: 0 };
-  const end = parseCell(document.getElementById("endCell")?.value) || { row: 26, col: 25 };
+
+  // If End Cell is left blank, default to the sheet's ACTUAL current
+  // last row — not a hardcoded "26". This is the real reason reading
+  // (and re-reading after an Upload or Auto Vocab Builder run) kept
+  // stopping at row 26/27 even on much bigger tables: the fallback used
+  // to be a fixed number instead of following the real sheet size.
+  const currentDataRowsAtStart = table.rows.length - 2; // minus header + language rows
+  const end = parseCell(document.getElementById("endCell")?.value) ||
+    { row: currentDataRowsAtStart, col: 25 };
+
   const reverse = document.getElementById("reverse")?.checked;
+
+  // AUTO-EXPAND: if the requested range (e.g. typing "A27" as Start/End
+  // Cell) reaches past rows that actually exist yet, grow the sheet to
+  // cover it first. Without this, table.rows[r+1] comes back empty for
+  // any row past whatever currently exists and the reader silently
+  // skips it — which is exactly why it looked like it "stopped at 26"
+  // and refused to start anywhere beyond that.
+  const neededDataRows = Math.max(start.row, end.row);
+  const currentDataRows = table.rows.length - 2; // minus header + language rows
+  if (neededDataRows > currentDataRows && typeof addNewRows === "function") {
+    addNewRows(neededDataRows - currentDataRows);
+  }
 
   let rowRange = [];
   let colRange = [];
@@ -1189,6 +1362,17 @@ async function startReading() {
               if (!isReading) return;
 
               cell.classList.add("reading");
+
+              // HEATMAP: count the cell the instant it's highlighted and
+              // begins playing — not when its audio/speech finishes. This
+              // is what the heatmap should have always keyed off of: a
+              // synchronous, per-cell increment tied directly to the cell
+              // that's actually being read right now. Doing it here (and
+              // ONLY here) means the count can never be misattributed to
+              // whatever cell happens to be playing later when Overlap is
+              // on, and every cell that gets read — including a single
+              // Column A / Column B pass — is guaranteed to register.
+              incrementCellListenCount(cell);
 
               // Only the FINAL repeat of THIS cell, when it is NOT the
               // last column in the row, is eligible to overlap into the
@@ -1505,6 +1689,16 @@ function uploadTable() {
    try { restorePracticeData(data.practiceData); }
    catch (pErr) { console.error("Practice data restore failed:", pErr); }
  }
+
+              // Keep the row-expansion counter in sync with what was
+              // actually just loaded — otherwise Tab-expansion, Upload
+              // Column, and the Auto Vocab Builder (which all rely on
+              // this counter for numbering/expanding further rows) stay
+              // stuck thinking the sheet only has its original row count.
+              if (typeof totalRows !== "undefined") {
+                totalRows = Math.max(totalRows, data.cells.length);
+              }
+
               alert(`✅ Table uploaded successfully! (${data.cells.length} rows)`);
 
             } catch (err) {
